@@ -1,7 +1,11 @@
 package main
 
 import (
+	"crypto/hmac"
+	"crypto/sha1"
+	"encoding/base64"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/oschwald/geoip2-golang"
@@ -50,5 +54,30 @@ func TestRankAnalyticsCountries(t *testing.T) {
 	}
 	if got[2].Code != "XX" || got[2].Name != "Unknown" {
 		t.Fatalf("blank country not labelled Unknown: %+v", got[2])
+	}
+}
+
+func TestConferenceICEServers(t *testing.T) {
+	t.Setenv("TURN_SECRET", "")
+	t.Setenv("TURN_URLS", "")
+	if got := conferenceICEServers("x"); len(got) != 1 {
+		t.Fatalf("without TURN config want STUN only, got %+v", got)
+	}
+
+	t.Setenv("TURN_SECRET", "north")
+	t.Setenv("TURN_URLS", "turn:turn.example.com:3478?transport=udp, turn:turn.example.com:3478?transport=tcp")
+	got := conferenceICEServers("conf-abc")
+	if len(got) != 2 || len(got[1].URLs) != 2 {
+		t.Fatalf("want STUN + TURN with 2 urls, got %+v", got)
+	}
+	turn := got[1]
+	// Recompute the coturn use-auth-secret password independently.
+	mac := hmac.New(sha1.New, []byte("north"))
+	mac.Write([]byte(turn.Username))
+	if want := base64.StdEncoding.EncodeToString(mac.Sum(nil)); turn.Credential != want {
+		t.Fatalf("credential %q, want %q", turn.Credential, want)
+	}
+	if !strings.HasSuffix(turn.Username, ":conf-abc") {
+		t.Fatalf("username %q missing label", turn.Username)
 	}
 }

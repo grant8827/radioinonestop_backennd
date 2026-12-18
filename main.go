@@ -26,9 +26,11 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
@@ -3634,18 +3636,55 @@ func sanitizeConfPasscode(s string) string {
 }
 
 type confMsg struct {
-	Type      string          `json:"type"`
-	PeerID    string          `json:"peerId,omitempty"`
-	From      string          `json:"from,omitempty"`
-	To        string          `json:"to,omitempty"`
-	Username  string          `json:"username,omitempty"`
-	IsHost    bool            `json:"isHost,omitempty"`
-	Peers     []confPeerInfo  `json:"peers,omitempty"`
-	SDP       string          `json:"sdp,omitempty"`
-	Candidate json.RawMessage `json:"candidate,omitempty"`
-	Message   string          `json:"message,omitempty"`
-	Code      string          `json:"code,omitempty"`
-	Passcode  string          `json:"passcode,omitempty"`
+	Type       string          `json:"type"`
+	PeerID     string          `json:"peerId,omitempty"`
+	From       string          `json:"from,omitempty"`
+	To         string          `json:"to,omitempty"`
+	Username   string          `json:"username,omitempty"`
+	IsHost     bool            `json:"isHost,omitempty"`
+	Peers      []confPeerInfo  `json:"peers,omitempty"`
+	SDP        string          `json:"sdp,omitempty"`
+	Candidate  json.RawMessage `json:"candidate,omitempty"`
+	Message    string          `json:"message,omitempty"`
+	Code       string          `json:"code,omitempty"`
+	Passcode   string          `json:"passcode,omitempty"`
+	IceServers []confICEServer `json:"iceServers,omitempty"`
+}
+
+// confICEServer matches the browser's RTCIceServer shape.
+type confICEServer struct {
+	URLs       []string `json:"urls"`
+	Username   string   `json:"username,omitempty"`
+	Credential string   `json:"credential,omitempty"`
+}
+
+// confTURNCredentialTTL is how long a relay login handed to a conference
+// participant stays valid. Long enough for a long show, short enough that a
+// leaked login soon stops working.
+const confTURNCredentialTTL = 12 * time.Hour
+
+// conferenceICEServers returns the STUN servers every call uses, plus a
+// short-lived login for our own TURN relay (coturn) when TURN_URLS and
+// TURN_SECRET are set. The login follows coturn's "use-auth-secret" scheme:
+// username = "<expiry unix time>:<label>", password = base64(HMAC-SHA1(secret,
+// username)), so coturn can check it without a user database.
+func conferenceICEServers(label string) []confICEServer {
+	servers := []confICEServer{{URLs: []string{"stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"}}}
+	secret := strings.TrimSpace(os.Getenv("TURN_SECRET"))
+	var urls []string
+	for _, u := range strings.Split(os.Getenv("TURN_URLS"), ",") {
+		if u = strings.TrimSpace(u); u != "" {
+			urls = append(urls, u)
+		}
+	}
+	if secret == "" || len(urls) == 0 {
+		return servers
+	}
+	username := fmt.Sprintf("%d:%s", time.Now().Add(confTURNCredentialTTL).Unix(), label)
+	mac := hmac.New(sha1.New, []byte(secret))
+	mac.Write([]byte(username))
+	credential := base64.StdEncoding.EncodeToString(mac.Sum(nil))
+	return append(servers, confICEServer{URLs: urls, Username: username, Credential: credential})
 }
 
 type confPeerInfo struct {
@@ -3809,7 +3848,7 @@ func handleConferenceSignal(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	joinedMsg := confMsg{Type: "joined", PeerID: peerID, IsHost: isRoomOwner, Peers: snapshot}
+	joinedMsg := confMsg{Type: "joined", PeerID: peerID, IsHost: isRoomOwner, Peers: snapshot, IceServers: conferenceICEServers("conf-" + peerID)}
 	if isRoomOwner {
 		joinedMsg.Passcode = roomPasscode // only the host is told the passcode
 	}
@@ -9065,6 +9104,11 @@ func main() {
 	}
 	log.Printf("[db] Connected to PostgreSQL")
 	startTrialExpirationWorker()
+	if os.Getenv("TURN_SECRET") != "" && os.Getenv("TURN_URLS") != "" {
+		log.Printf("[conference] TURN relay enabled: %s", os.Getenv("TURN_URLS"))
+	} else {
+		log.Printf("[conference] TURN relay not configured (TURN_URLS, TURN_SECRET) — guests on strict networks may get no audio")
+	}
 
 	// Do not clear station live state here. Browser encoders can run on the
 	// dedicated DigitalOcean worker and must survive Railway API redeploys.
