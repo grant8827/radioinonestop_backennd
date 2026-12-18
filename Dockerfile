@@ -13,7 +13,22 @@ FROM alpine:latest
 RUN apk --no-cache add ca-certificates tzdata ffmpeg curl tar
 WORKDIR /app
 COPY --from=builder /app/server .
-# Download GeoLite2-Country database at build time.
+# Listener countries: download the free DB-IP Country Lite database at build
+# time (no account or key needed; licence CC BY 4.0, credited on the Listeners
+# page). DB-IP publishes one file per month, so fall back to last month's file
+# early in a month. A failed download does not stop the build; the server then
+# logs "[geoip] No country database found" and saves listeners as Unknown.
+RUN \
+    this_month=$(date -u +%Y-%m); \
+    last_month=$(date -u -d "@$(( $(date -u +%s) - 2764800 ))" +%Y-%m); \
+    for m in "$this_month" "$last_month"; do \
+      if curl -fsSL "https://download.db-ip.com/free/dbip-country-lite-${m}.mmdb.gz" -o /tmp/dbip.mmdb.gz; then \
+        gunzip -c /tmp/dbip.mmdb.gz > /app/dbip-country-lite.mmdb && rm -f /tmp/dbip.mmdb.gz && \
+        echo "GeoIP: DB-IP Country Lite ${m} installed" && break; \
+      fi; \
+    done; \
+    [ -s /app/dbip-country-lite.mmdb ] || echo "WARNING: DB-IP country database download failed"
+# Optional: MaxMind GeoLite2-Country instead (used first when present).
 # Set MAXMIND_LICENSE_KEY as a Railway build argument / secret.
 ARG MAXMIND_LICENSE_KEY
 RUN if [ -n "$MAXMIND_LICENSE_KEY" ]; then \

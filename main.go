@@ -27,6 +27,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -46,6 +47,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -661,6 +663,7 @@ func initDB(dsn string) error {
 		`ALTER TABLE stations ADD COLUMN IF NOT EXISTS trial_used BOOLEAN NOT NULL DEFAULT false`,
 		`ALTER TABLE stations ADD COLUMN IF NOT EXISTS trial_started_at TIMESTAMPTZ`,
 		`ALTER TABLE stations ADD COLUMN IF NOT EXISTS trial_ends_at TIMESTAMPTZ`,
+		`ALTER TABLE stations ADD COLUMN IF NOT EXISTS conference_passcode TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE users ADD COLUMN IF NOT EXISTS otp_code TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE users ADD COLUMN IF NOT EXISTS otp_expires_at TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE users ADD COLUMN IF NOT EXISTS is_email_verified BOOLEAN NOT NULL DEFAULT false`,
@@ -768,8 +771,7 @@ func initDB(dsn string) error {
 				('professional', 'Professional', jsonb_build_array(
 					'Everything in Starter',
 					'96 or 128 kbps audio streaming',
-					'Conference rooms',
-					'Up to 10 participants',
+					'Conference rooms (up to 2 guests)',
 					'Priority audio processing',
 					'Up to 1000 concurrent listeners'
 				)),
@@ -1012,11 +1014,29 @@ func initDB(dsn string) error {
 
 var geoipDB *geoip2.Reader
 
+// geoipCandidatePaths lists where the Docker image puts a country database.
+// A MaxMind file (built with MAXMIND_LICENSE_KEY) wins over the free DB-IP
+// Country Lite file that every build downloads.
+var geoipCandidatePaths = []string{
+	"/app/GeoLite2-Country.mmdb",
+	"/app/dbip-country-lite.mmdb",
+	"GeoLite2-Country.mmdb",
+	"dbip-country-lite.mmdb",
+}
+
 func initGeoIP() {
-	path := os.Getenv("GEOIP_DB_PATH")
+	path := strings.TrimSpace(os.Getenv("GEOIP_DB_PATH"))
 	if path == "" {
-		log.Printf("[geoip] GEOIP_DB_PATH not set — country resolution disabled")
-		log.Printf("[geoip] Download GeoLite2-Country.mmdb from https://dev.maxmind.com/geoip/geolite2-free-geolocation-data")
+		for _, candidate := range geoipCandidatePaths {
+			if info, statErr := os.Stat(candidate); statErr == nil && !info.IsDir() {
+				path = candidate
+				break
+			}
+		}
+	}
+	if path == "" {
+		log.Printf("[geoip] No country database found — every listener will be saved as Unknown")
+		log.Printf("[geoip] Rebuild the Docker image (it downloads DB-IP Country Lite) or set GEOIP_DB_PATH")
 		return
 	}
 	var err error
@@ -1037,8 +1057,9 @@ func resolveCountry(ipStr string) (code, name string) {
 	if ip == nil {
 		return
 	}
-	// Private / loopback addresses → mark as Local.
-	for _, cidr := range []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "::1/128", "fc00::/7"} {
+	// Private, loopback, link-local and carrier-grade NAT addresses (used by
+	// cloud proxies) are never real listener locations → mark as Local.
+	for _, cidr := range []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "::1/128", "fc00::/7", "fe80::/10"} {
 		_, block, _ := net.ParseCIDR(cidr)
 		if block != nil && block.Contains(ip) {
 			return "LC", "Local"
@@ -1550,6 +1571,8 @@ type analyticsCountry struct {
 
 type analyticsResponse struct {
 	LiveCount       int                `json:"live_count"`
+	CountryDays     int                `json:"country_days"`
+	LiveCountries   []analyticsCountry `json:"live_countries"`
 	DailySessions   int                `json:"daily_sessions"`
 	MonthlySessions int                `json:"monthly_sessions"`
 	TotalListeners  int                `json:"total_listeners"`
@@ -1560,6 +1583,36 @@ type analyticsResponse struct {
 	RawSample       json.RawMessage    `json:"raw_sample"`
 }
 
+// rankAnalyticsCountries turns per-country counts into a list sorted by
+// listeners (most first) with each country's share of the total.
+func rankAnalyticsCountries(counts map[string]*analyticsCountry) []analyticsCountry {
+	out := make([]analyticsCountry, 0, len(counts))
+	total := 0
+	for _, c := range counts {
+		total += c.Count
+	}
+	for _, c := range counts {
+		e := *c
+		if e.Code == "" {
+			e.Code = "XX"
+		}
+		if strings.TrimSpace(e.Name) == "" {
+			e.Name = "Unknown"
+		}
+		if total > 0 {
+			e.Pct = float64(e.Count) / float64(total) * 100
+		}
+		out = append(out, e)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Count != out[j].Count {
+			return out[i].Count > out[j].Count
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
 func handleAnalytics(w http.ResponseWriter, r *http.Request) {
 	userID, ok := r.Context().Value(contextKeyUserID).(string)
 	if !ok || userID == "" {
@@ -1567,39 +1620,54 @@ func handleAnalytics(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// ── Live count from in-memory sessions ──────────────────────────────────
+	// ── Period and time zone ────────────────────────────────────────────────
+	// days: 1 = today, or the last 7 / 30 / 90 days including today.
+	// tz: the viewer's IANA time zone so "today" matches their clock.
+	countryDays := 30
+	switch r.URL.Query().Get("days") {
+	case "1":
+		countryDays = 1
+	case "7":
+		countryDays = 7
+	case "90":
+		countryDays = 90
+	}
+	loc := time.UTC
+	if tz := strings.TrimSpace(r.URL.Query().Get("tz")); tz != "" && len(tz) <= 64 {
+		if l, err := time.LoadLocation(tz); err == nil {
+			loc = l
+		}
+	}
+
+	// ── Live count and live countries from in-memory sessions ───────────────
+	liveCounts := map[string]*analyticsCountry{}
+	addLive := func(code, name string) {
+		e := liveCounts[code]
+		if e == nil {
+			e = &analyticsCountry{Code: code, Name: name}
+			liveCounts[code] = e
+		}
+		e.Count++
+	}
 	activeSessionsMu.Lock()
-	// Snapshot country counts from active sessions.
-	countryCounts := map[string]struct {
-		code, name string
-		n          int
-	}{}
 	for _, sess := range activeSessions[userID] {
-		e := countryCounts[sess.countryCode]
-		e.code = sess.countryCode
-		e.name = sess.countryName
-		e.n++
-		countryCounts[sess.countryCode] = e
+		addLive(sess.countryCode, sess.countryName)
 	}
 	activeSessionsMu.Unlock()
 	webListenerSessionsMu.Lock()
 	for _, sess := range webListenerSessions {
-		if sess.userID != userID {
-			continue
+		if sess.userID == userID {
+			addLive(sess.countryCode, sess.countryName)
 		}
-		e := countryCounts[sess.countryCode]
-		e.code = sess.countryCode
-		e.name = sess.countryName
-		e.n++
-		countryCounts[sess.countryCode] = e
 	}
 	webListenerSessionsMu.Unlock()
 	liveCount := totalLiveListenerCount(userID)
 
-	now := time.Now().UTC()
-	dayStart := now.Truncate(24 * time.Hour)
-	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
-	weeksAgo6 := now.AddDate(0, 0, -42)
+	nowLocal := time.Now().In(loc)
+	dayStart := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, loc)
+	monthStart := time.Date(nowLocal.Year(), nowLocal.Month(), 1, 0, 0, 0, 0, loc)
+	countryStart := dayStart.AddDate(0, 0, -(countryDays - 1))
+	weeksAgo6 := time.Now().UTC().AddDate(0, 0, -42)
 
 	// ── Daily sessions ──────────────────────────────────────────────────────
 	var dailySessions int
@@ -1621,47 +1689,25 @@ func handleAnalytics(w http.ResponseWriter, r *http.Request) {
 	db.QueryRow(`SELECT COALESCE(AVG(connected_secs), 0) FROM listener_sessions
 		WHERE user_id = $1 AND connected_secs > 0`, userID).Scan(&avgDuration) //nolint:errcheck
 
-	// ── Country breakdown (active sessions) ─────────────────────────────────
-	// If no active sessions, fall back to today's DB rows.
-	if len(countryCounts) == 0 {
-		rows, err := db.Query(`SELECT country_code, country_name, COUNT(DISTINCT ip_hash)
-			FROM listener_sessions WHERE user_id = $1 AND started_at >= $2
-			GROUP BY country_code, country_name ORDER BY 3 DESC LIMIT 20`, userID, dayStart)
-		if err == nil {
-			defer rows.Close()
-			for rows.Next() {
-				var code, name string
-				var n int
-				if rows.Scan(&code, &name, &n) == nil {
-					countryCounts[code] = struct {
-						code, name string
-						n          int
-					}{code, name, n}
-				}
+	// ── Country breakdown from saved sessions over the chosen period ────────
+	// Every session (web player and Icecast) is written to listener_sessions
+	// when it starts, so this includes people listening right now.
+	periodCounts := map[string]*analyticsCountry{}
+	if rows, err := db.Query(`SELECT country_code, MAX(country_name), COUNT(DISTINCT ip_hash)
+		FROM listener_sessions WHERE user_id = $1 AND started_at >= $2
+		GROUP BY country_code`, userID, countryStart); err != nil {
+		log.Printf("[analytics] country query failed for %s: %v", userID, err)
+	} else {
+		defer rows.Close()
+		for rows.Next() {
+			var c analyticsCountry
+			if rows.Scan(&c.Code, &c.Name, &c.Count) == nil {
+				periodCounts[c.Code] = &c
 			}
 		}
 	}
-
-	countries := make([]analyticsCountry, 0, len(countryCounts))
-	total := 0
-	for _, e := range countryCounts {
-		total += e.n
-	}
-	for _, e := range countryCounts {
-		pct := 0.0
-		if total > 0 {
-			pct = float64(e.n) / float64(total) * 100
-		}
-		countries = append(countries, analyticsCountry{Code: e.code, Name: e.name, Count: e.n, Pct: pct})
-	}
-	// Sort by count desc.
-	for i := 0; i < len(countries); i++ {
-		for j := i + 1; j < len(countries); j++ {
-			if countries[j].Count > countries[i].Count {
-				countries[i], countries[j] = countries[j], countries[i]
-			}
-		}
-	}
+	countries := rankAnalyticsCountries(periodCounts)
+	liveCountries := rankAnalyticsCountries(liveCounts)
 
 	// ── 6-week chart (weekly unique listeners) ───────────────────────────────
 	chartLabels := make([]string, 6)
@@ -1706,6 +1752,8 @@ func handleAnalytics(w http.ResponseWriter, r *http.Request) {
 		TotalListeners:  totalListeners,
 		AvgDurationSecs: avgDuration,
 		Countries:       countries,
+		CountryDays:     countryDays,
+		LiveCountries:   liveCountries,
 		ChartLabels:     chartLabels,
 		ChartData:       chartData,
 		RawSample:       json.RawMessage(rawJSON),
@@ -3566,6 +3614,25 @@ var (
 	confRoomsMu sync.Mutex
 )
 
+const (
+	confMaxUsernameRunes = 64
+	confMaxPasscodeLen   = 32
+)
+
+// sanitizeConfPasscode keeps the same character set the host UI allows.
+func sanitizeConfPasscode(s string) string {
+	var b strings.Builder
+	for _, c := range strings.TrimSpace(s) {
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' {
+			b.WriteRune(c)
+			if b.Len() >= confMaxPasscodeLen {
+				break
+			}
+		}
+	}
+	return b.String()
+}
+
 type confMsg struct {
 	Type      string          `json:"type"`
 	PeerID    string          `json:"peerId,omitempty"`
@@ -3577,6 +3644,8 @@ type confMsg struct {
 	SDP       string          `json:"sdp,omitempty"`
 	Candidate json.RawMessage `json:"candidate,omitempty"`
 	Message   string          `json:"message,omitempty"`
+	Code      string          `json:"code,omitempty"`
+	Passcode  string          `json:"passcode,omitempty"`
 }
 
 type confPeerInfo struct {
@@ -3589,9 +3658,14 @@ func handleConferenceSignal(w http.ResponseWriter, r *http.Request) {
 	roomID := strings.TrimSpace(r.URL.Query().Get("room"))
 	username := strings.TrimSpace(r.URL.Query().Get("username"))
 	token := r.URL.Query().Get("token")
+	pwd := r.URL.Query().Get("pwd")
 
 	if roomID == "" || username == "" {
 		http.Error(w, "room and username required", http.StatusBadRequest)
+		return
+	}
+	if len(roomID) > 64 {
+		http.Error(w, "invalid room id", http.StatusBadRequest)
 		return
 	}
 	for _, c := range roomID {
@@ -3599,6 +3673,9 @@ func handleConferenceSignal(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invalid room id", http.StatusBadRequest)
 			return
 		}
+	}
+	if runes := []rune(username); len(runes) > confMaxUsernameRunes {
+		username = strings.TrimSpace(string(runes[:confMaxUsernameRunes]))
 	}
 
 	isRoomOwner := false
@@ -3612,38 +3689,51 @@ func handleConferenceSignal(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	var roomPlan string
-	if dbErr := db.QueryRow(`SELECT plan FROM stations WHERE user_id = $1`, roomID).Scan(&roomPlan); dbErr != nil {
+	var roomPlan, roomPasscode string
+	if dbErr := db.QueryRow(`SELECT plan, COALESCE(conference_passcode, '') FROM stations WHERE user_id = $1`, roomID).Scan(&roomPlan, &roomPasscode); dbErr != nil {
 		roomPlan = "starter"
+		roomPasscode = ""
 	}
 	limit, conferenceEnabled := conferenceGuestLimitForPlan(roomPlan)
-	if isRoomOwner && !conferenceEnabled {
-		http.Error(w, "Conference rooms are available on Professional and above", http.StatusForbidden)
-		return
-	}
 
-	if !isRoomOwner {
-		if !conferenceEnabled {
-			http.Error(w, "This station's package does not include conference rooms", http.StatusForbidden)
-			return
+	// Decide up front whether this connection may join. Rejections are sent
+	// over the socket after the upgrade, because browsers hide the body of a
+	// failed WebSocket handshake and the user would only see a generic error.
+	var rejectReason, rejectCode string
+	switch {
+	case isRoomOwner && !conferenceEnabled:
+		rejectReason, rejectCode = "Conference rooms are available on Professional and above.", "plan"
+	case !conferenceEnabled:
+		rejectReason, rejectCode = "This station's package does not include conference rooms.", "plan"
+	case stationPublishingDisabled(roomID):
+		// Same gate as broadcasting: suspended accounts and expired unpaid trials.
+		if isRoomOwner {
+			rejectReason = "Your account is suspended or your trial has ended. Renew your plan to host conference rooms."
+		} else {
+			rejectReason = "This station's conference room is not available right now."
 		}
-		confRoomsMu.Lock()
-		existing := confRooms[roomID]
-		var count int
-		if existing != nil {
-			existing.mu.RLock()
-			count = len(existing.peers)
-			existing.mu.RUnlock()
-		}
-		confRoomsMu.Unlock()
-		if count >= limit+1 {
-			http.Error(w, fmt.Sprintf("Room is full (%d/%d guests)", limit, limit), http.StatusForbidden)
-			return
+		rejectCode = "inactive"
+	case !isRoomOwner && roomPasscode != "" && subtle.ConstantTimeCompare([]byte(pwd), []byte(roomPasscode)) != 1:
+		if pwd == "" {
+			rejectReason, rejectCode = "This room is protected by a passcode. Enter it to join.", "passcode_required"
+		} else {
+			rejectReason, rejectCode = "Incorrect passcode.", "passcode_invalid"
 		}
 	}
 
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
+		return
+	}
+
+	reject := func(reason, code string) {
+		_ = conn.WriteJSON(confMsg{Type: "error", Message: reason, Code: code})
+		_ = conn.WriteControl(websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.ClosePolicyViolation, ""), time.Now().Add(time.Second))
+		conn.Close()
+	}
+	if rejectReason != "" {
+		reject(rejectReason, rejectCode)
 		return
 	}
 
@@ -3653,16 +3743,35 @@ func handleConferenceSignal(w http.ResponseWriter, r *http.Request) {
 
 	peer := &confPeer{id: peerID, username: username, isHost: isRoomOwner, conn: conn}
 
+	// Admission. The guest-count check and the insert happen under the same
+	// locks so simultaneous joins cannot overfill the room. Only guests count
+	// toward the plan limit; the host never takes a guest slot. Lock order is
+	// always confRoomsMu -> room.mu.
 	confRoomsMu.Lock()
 	room, exists := confRooms[roomID]
 	if !exists {
 		room = &confRoomState{peers: make(map[string]*confPeer)}
 		confRooms[roomID] = room
 	}
-	confRoomsMu.Unlock()
-
-	var staleHostPeers []*confPeer
 	room.mu.Lock()
+	if !isRoomOwner {
+		guests := 0
+		for _, p := range room.peers {
+			if !p.isHost {
+				guests++
+			}
+		}
+		if guests >= limit {
+			if len(room.peers) == 0 {
+				delete(confRooms, roomID)
+			}
+			room.mu.Unlock()
+			confRoomsMu.Unlock()
+			reject(fmt.Sprintf("Room is full (%d/%d guests).", guests, limit), "full")
+			return
+		}
+	}
+	var staleHostPeers []*confPeer
 	if isRoomOwner {
 		for id, p := range room.peers {
 			if p.isHost {
@@ -3677,6 +3786,7 @@ func handleConferenceSignal(w http.ResponseWriter, r *http.Request) {
 	}
 	room.peers[peerID] = peer
 	room.mu.Unlock()
+	confRoomsMu.Unlock()
 
 	if len(staleHostPeers) > 0 {
 		left := confMsg{Type: "peer_left"}
@@ -3699,7 +3809,11 @@ func handleConferenceSignal(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	peer.writeJSON(confMsg{Type: "joined", PeerID: peerID, IsHost: isRoomOwner, Peers: snapshot})
+	joinedMsg := confMsg{Type: "joined", PeerID: peerID, IsHost: isRoomOwner, Peers: snapshot}
+	if isRoomOwner {
+		joinedMsg.Passcode = roomPasscode // only the host is told the passcode
+	}
+	peer.writeJSON(joinedMsg)
 
 	joined := confMsg{Type: "peer_joined", PeerID: peerID, Username: username, IsHost: isRoomOwner}
 	room.mu.RLock()
@@ -3755,28 +3869,41 @@ func handleConferenceSignal(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			target.writeJSON(confMsg{Type: msg.Type, From: peerID, SDP: msg.SDP, Candidate: msg.Candidate})
+		case "set_passcode":
+			// Only the room owner may change the passcode. It is stored on the
+			// station so it survives the host leaving and server restarts.
+			if !peer.isHost {
+				continue
+			}
+			code := sanitizeConfPasscode(msg.Message)
+			if _, dbErr := db.Exec(`UPDATE stations SET conference_passcode = $1 WHERE user_id = $2`, code, roomID); dbErr != nil {
+				log.Printf("[conference] could not save passcode for room %s: %v", roomID, dbErr)
+				peer.writeJSON(confMsg{Type: "passcode_error", Message: "Could not save the passcode. Try again."})
+				continue
+			}
+			peer.writeJSON(confMsg{Type: "passcode_saved", Passcode: code})
 		}
 	}
 
 	close(done)
 	conn.Close()
 
+	confRoomsMu.Lock()
 	room.mu.Lock()
 	delete(room.peers, peerID)
-	empty := len(room.peers) == 0
+	remaining := make([]*confPeer, 0, len(room.peers))
+	for _, p := range room.peers {
+		remaining = append(remaining, p)
+	}
 	room.mu.Unlock()
-
-	if empty {
-		confRoomsMu.Lock()
+	if len(remaining) == 0 && confRooms[roomID] == room {
 		delete(confRooms, roomID)
-		confRoomsMu.Unlock()
-	} else {
-		left := confMsg{Type: "peer_left", PeerID: peerID}
-		room.mu.RLock()
-		for _, p := range room.peers {
-			p.writeJSON(left)
-		}
-		room.mu.RUnlock()
+	}
+	confRoomsMu.Unlock()
+
+	left := confMsg{Type: "peer_left", PeerID: peerID}
+	for _, p := range remaining {
+		p.writeJSON(left)
 	}
 }
 
